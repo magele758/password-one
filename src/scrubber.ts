@@ -337,7 +337,7 @@ export class OutputScrubber {
       if (fullUpper !== value) pushVariant(alias, 'url_encoded', fullUpper);
       if (fullLower !== value) pushVariant(alias, 'url_encoded', fullLower);
 
-      // 6. JSON-escaped (single & nested double serialization)
+      // 6. JSON-escaped (single, forward-slash escaped & nested double serialization)
       const jsonSingle = JSON.stringify(value).slice(1, -1);
       if (jsonSingle !== value) {
         pushVariant(alias, 'json_escaped', jsonSingle);
@@ -346,10 +346,18 @@ export class OutputScrubber {
           pushVariant(alias, 'json_escaped', jsonDouble);
         }
       }
+      if (value.includes('/')) {
+        const jsonSlash = jsonSingle.replace(/\//g, '\\/');
+        pushVariant(alias, 'json_escaped', jsonSlash);
+        const jsonSlashDouble = JSON.stringify(jsonSlash).slice(1, -1);
+        if (jsonSlashDouble !== jsonSlash) {
+          pushVariant(alias, 'json_escaped', jsonSlashDouble);
+        }
+      }
 
       // 3-phase Base64 interior slices for misaligned streams
       const phases = computeThreePhaseBase64Slices(value);
-      for (const s of phases.std) pushVariant(alias, ' basic_auth'.trim() as EncodingKind, s);
+      for (const s of phases.std) pushVariant(alias, 'basic_auth', s);
       for (const u of phases.url) pushVariant(alias, 'base64_url', u);
     }
 
@@ -386,38 +394,49 @@ export class OutputScrubber {
       }
     };
 
-    const validSecrets = secrets.filter((s) => s.value && s.value.length >= 4);
+    const validSecrets = secrets
+      .filter((s) => s.value && s.value.length >= 4)
+      .sort((a, b) => b.value.length - a.value.length);
 
     if (validSecrets.length > 0) {
+      const minSecretBytes = Math.min(...validSecrets.map((s) => Buffer.byteLength(s.value, 'utf8')));
+      const minB64TokenLen = Math.max(6, Math.ceil((minSecretBytes * 4) / 3));
+
       // Pass A: Active HTTP Basic Auth header decode inspection (catches arbitrary username:secret)
-      text = text.replace(/\b(Basic\s+)([A-Za-z0-9+/=_-]{8,})/gi, (full, prefix: string, token: string) => {
-        const decoded = tryDecodeBase64Utf8(token);
-        if (!decoded) return full;
-        for (const s of validSecrets) {
-          if (decoded.includes(s.value)) {
-            recordHit(`pw1://${s.alias}`, 'basic_auth', 1, s.alias);
-            return `${prefix}[REDACTED:pw1://${s.alias}]`;
+      const passASegments = text.split(/(\[REDACTED:[^\]]+\])/g);
+      for (let i = 0; i < passASegments.length; i++) {
+        const seg = passASegments[i]!;
+        if (seg.startsWith('[REDACTED:') && seg.endsWith(']')) continue;
+        passASegments[i] = seg.replace(/\b(Basic\s+)([A-Za-z0-9+/=_-]{6,})/gi, (full, prefix: string, token: string) => {
+          if (token.length < minB64TokenLen) return full;
+          const decoded = tryDecodeBase64Utf8(token);
+          if (!decoded) return full;
+          for (const s of validSecrets) {
+            if (decoded.includes(s.value)) {
+              recordHit(`pw1://${s.alias}`, 'basic_auth', 1, s.alias);
+              return `${prefix}[REDACTED:pw1://${s.alias}]`;
+            }
           }
-        }
-        return full;
-      });
+          return full;
+        });
+      }
+      text = passASegments.join('');
 
       // Pass B: Active percent-encoded span inspection (catches partial/mixed %XX encodings)
       // Uses linear O(N) maximal span matching (no regex backtracking) and splices only matched
       // byte ranges so unrelated %22/%5C sequences in compact JSON or query strings are preserved.
       if (text.includes('%')) {
-        const sortedByLength = [...validSecrets].sort((a, b) => b.value.length - a.value.length);
         const narrowSegments = text.split(/(\[REDACTED:[^\]]+\])/g);
         for (let i = 0; i < narrowSegments.length; i++) {
           const seg = narrowSegments[i]!;
           if ((seg.startsWith('[REDACTED:') && seg.endsWith(']')) || !seg.includes('%')) continue;
           narrowSegments[i] = seg.replace(NARROW_SPAN_REGEX, (span) =>
-            scrubPercentSpan(span, sortedByLength, recordHit)
+            scrubPercentSpan(span, validSecrets, recordHit)
           );
         }
         text = narrowSegments.join('');
 
-        const delimSecrets = sortedByLength.filter((s) => STRUCTURAL_DELIM_REGEX.test(s.value));
+        const delimSecrets = validSecrets.filter((s) => STRUCTURAL_DELIM_REGEX.test(s.value));
         if (delimSecrets.length > 0 && text.includes('%')) {
           const wideSegments = text.split(/(\[REDACTED:[^\]]+\])/g);
           for (let i = 0; i < wideSegments.length; i++) {
@@ -431,24 +450,34 @@ export class OutputScrubber {
         }
       }
 
-      // Pass C: Active standalone Base64 / Base64URL token decode inspection (catches user:secret or JSON-wrapped b64)
-      text = text.replace(/(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/]{12,}={0,2}|[A-Za-z0-9_-]{12,})(?![A-Za-z0-9+/=_-])/g, (token) => {
-        if (token.includes('REDACTED')) return token;
-        const decoded = tryDecodeBase64Utf8(token);
-        if (!decoded) return token;
-        for (const s of validSecrets) {
-          if (decoded.includes(s.value)) {
-            const kind: EncodingKind = decoded.includes(`:${s.value}`)
-              ? 'basic_auth'
-              : token.includes('-') || token.includes('_')
-                ? 'base64_url'
-                : 'base64_std';
-            recordHit(`pw1://${s.alias}`, kind, 1, s.alias);
-            return `[REDACTED:pw1://${s.alias}]`;
+      // Pass C: Active standalone Base64 / Base64URL token decode inspection (catches user:secret or JSON-wrapped b64,
+      // including values immediately after "=" such as "token=<b64>" or "Fallback=<b64>")
+      const passCSegments = text.split(/(\[REDACTED:[^\]]+\])/g);
+      for (let i = 0; i < passCSegments.length; i++) {
+        const seg = passCSegments[i]!;
+        if (seg.startsWith('[REDACTED:') && seg.endsWith(']')) continue;
+        passCSegments[i] = seg.replace(
+          /(?<![A-Za-z0-9+/_-])([A-Za-z0-9+/]{6,}={0,2}|[A-Za-z0-9_-]{6,})(?![A-Za-z0-9+/=_-])/g,
+          (token) => {
+            if (token.length < minB64TokenLen || token.includes('REDACTED')) return token;
+            const decoded = tryDecodeBase64Utf8(token);
+            if (!decoded) return token;
+            for (const s of validSecrets) {
+              if (decoded.includes(s.value)) {
+                const kind: EncodingKind = decoded.includes(`:${s.value}`)
+                  ? 'basic_auth'
+                  : token.includes('-') || token.includes('_')
+                    ? 'base64_url'
+                    : 'base64_std';
+                recordHit(`pw1://${s.alias}`, kind, 1, s.alias);
+                return `[REDACTED:pw1://${s.alias}]`;
+              }
+            }
+            return token;
           }
-        }
-        return token;
-      });
+        );
+      }
+      text = passCSegments.join('');
 
       // Pass D: Deterministic 6-encoding exact & substring variant replacement
       const variants = this.buildVariants(validSecrets);
@@ -510,18 +539,10 @@ export class OutputScrubber {
     const aliasSet = new Set<string>();
 
     for (const [k, v] of Object.entries(headers)) {
-      const lower = k.toLowerCase();
-      if (lower === 'authorization' || lower === 'proxy-authorization' || lower === 'www-authenticate') {
-        const res = this.scrub(v, secrets);
-        out[k] = res.scrubbedText;
-        redactionsCount += res.redactionsCount;
-        for (const a of res.redactedAliases) aliasSet.add(a);
-      } else {
-        const res = this.scrub(v, secrets);
-        out[k] = res.scrubbedText;
-        redactionsCount += res.redactionsCount;
-        for (const a of res.redactedAliases) aliasSet.add(a);
-      }
+      const res = this.scrub(v, secrets);
+      out[k] = res.scrubbedText;
+      redactionsCount += res.redactionsCount;
+      for (const a of res.redactedAliases) aliasSet.add(a);
     }
 
     return {

@@ -448,7 +448,12 @@ export async function startPasswordOneServer(
 
       if (method === 'DELETE' && pathname.startsWith('/v1/secrets/')) {
         const rawSuffix = pathname.slice('/v1/secrets/'.length);
-        const alias = decodeURIComponent(rawSuffix);
+        let alias: string;
+        try {
+          alias = decodeURIComponent(rawSuffix);
+        } catch {
+          throw new PasswordOneError('INVALID_INPUT', 'Malformed URL-encoded secret alias in DELETE path', 400);
+        }
         if (!alias) {
           throw new PasswordOneError('INVALID_INPUT', 'Missing secret alias in DELETE path', 400);
         }

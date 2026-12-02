@@ -102,3 +102,15 @@ The LLM receives `pw1_list_handles`, `pw1_http_request`, `pw1_exec_command`, `pw
 1. **Supervisor** holds administrative provisioning access and mints a job-scoped grant (`POST /v1/grants` with `agentId: "worker-pr-42"`, `maxUses: 5`, `ttlSeconds: 180`).
 2. **Untrusted Sandboxed Worker** receives only `grant_xxx` and `{{pw1://github/bot_token}}`.
 3. **Post-Run Verification**: Supervisor queries `GET /v1/audit` to confirm `verification.valid === true` and verify zero `DENY` / `TAMPER_DETECTED` anomalies occurred during autonomous execution.
+
+---
+
+## 6. Post-Initial Security Hardening & Independent Verification (`epc_19eff664b056`)
+
+Following the initial build documented in [PROCESS.md](./PROCESS.md), an adversarial code review identified and patched five concrete edge-case security gaps (covered by regression tests `32`–`36` in `src/password-one.test.ts`):
+
+1. **Mandatory Grant `agentId` Enforcement & Atomic Multi-Secret Validation (`src/vault.ts`, `src/broker.ts`)**: `consumeGrant()` previously skipped `agentId` comparison when the caller omitted `agentId`. Leases now strictly require a non-empty matching `agentId` (without disclosing the bound `agentId` in error responses), and multi-secret requests validate all policies and grants before consuming any grant use.
+2. **Fail-Closed Subprocess Policy & `PATH`/Env-Injection Isolation (`src/crypto.ts`, `src/broker.ts`)**: Policies granting `exec` now fail closed unless explicit `allowedCommands` are bound (forbidding environment-harvesting binaries); non-secret `req.env` rejects secret handles so `allowEnvInjection: false` cannot be bypassed; `PATH` and interpreter/linker hijack variables (`PYTHONPATH`, `NODE_PATH`, `RUBYOPT`, `PERL5OPT`, `JAVA_TOOL_OPTIONS`, `IFS`, `LD_AUDIT`, `DYLD_FRAMEWORK_PATH`, `OPENSSL_CONF`, etc.) are blocked.
+3. **Redirect Trail & Reflected Query/Path Secret Protection (`src/broker.ts`)**: `executeHttp()` now scrubs `redirects[].fromUrl`/`toUrl`, strips inline URL query secret keys and reflected redirect query secrets in `strip` mode, blocks cross-origin redirects carrying secret material in the target hostname/path, and scrubs synchronous `http.request` errors.
+4. **Scrubber Pass C `=` Boundary Fix & `\/` JSON Escaping (`src/scrubber.ts`)**: Removed `=` from Pass C's negative lookbehind and scaled the minimum token length to active secret byte length so Base64 tokens immediately following `=` (including 4–8 byte secrets and misaligned `user:secret` Basic pairs) are redacted completely with zero leaked prefix bytes; added forward-slash JSON (`\/`) escape handling and longest-match secret ordering.
+5. **Audit Transaction Atomicity & Malformed DELETE Handling (`src/vault.ts`, `src/server.ts`)**: Wrapped hash-chain sequence allocation and insert in `BEGIN IMMEDIATE` transactions and converted malformed percent-encoding in `DELETE /v1/secrets/:alias` into clean `400 INVALID_INPUT` responses.

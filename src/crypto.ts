@@ -107,17 +107,31 @@ export function normalizePolicy(input: SecretPolicyInput): SecretPolicy {
   }
 
   const cmdSet = new Set<string>();
+  const forbiddenCommands = new Set(['env', 'printenv', 'set', 'export', 'declare', 'typeset']);
   for (const c of input.allowedCommands ?? []) {
     const trimmed = c.trim();
-    if (!trimmed || trimmed.includes('/') || trimmed.includes(' ')) {
+    if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes(' ')) {
       throw new PasswordOneError(
         'INVALID_INPUT',
         `Invalid command basename "${c}" in allowedCommands (provide binary name only, e.g. "curl")`
       );
     }
+    if (forbiddenCommands.has(trimmed.toLowerCase())) {
+      throw new PasswordOneError(
+        'INVALID_INPUT',
+        `Environment harvesting command "${trimmed}" is forbidden in allowedCommands`
+      );
+    }
     cmdSet.add(trimmed);
   }
   const allowedCommands = Array.from(cmdSet).sort();
+
+  if (allowedTools.includes('exec') && allowedCommands.length === 0) {
+    throw new PasswordOneError(
+      'INVALID_INPUT',
+      'Secrets permitting "exec" must bind at least one explicit allowedCommands binary name'
+    );
+  }
 
   const crossOriginRedirect = input.crossOriginRedirect ?? 'block';
   if (crossOriginRedirect !== 'block' && crossOriginRedirect !== 'strip') {

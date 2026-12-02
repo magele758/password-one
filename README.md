@@ -70,7 +70,7 @@ Simple placeholder wrappers (`{{STRIPE_KEY}}` -> `sk_live_...`) fail against rea
 ## Quick Start (Zero Dependencies, Node >= 23.6 / v26)
 
 ```bash
-# Run 22 unit, cryptographic, HTTP, MCP & adversarial benchmark tests
+# Run 36 unit, cryptographic, HTTP, MCP, adversarial & hardening tests
 npm test
 
 # Type-check strict TypeScript (zero external dependencies)
@@ -189,7 +189,7 @@ password-one/
 │   ├── benchmark.ts         # Live 8-scenario Red-vs-Blue adversarial & latency benchmark
 │   ├── cli.ts               # CLI entrypoint (serve | mcp | benchmark | demo)
 │   ├── index.ts             # Programmatic SDK exports
-│   └── password-one.test.ts # 22 unit, tamper, SSRF, redirect, scrubber, HTTP & MCP tests
+│   └── password-one.test.ts # 36 unit, tamper, SSRF, redirect, scrubber, HTTP, MCP & hardening tests
 ├── types/
 │   └── node-minimal.d.ts    # Zero-dependency Node v26 built-in TypeScript declarations
 ├── package.json

@@ -30,13 +30,29 @@ const FORBIDDEN_SNIFF_COMMANDS = new Set([
 ]);
 
 const FORBIDDEN_INJECT_ENV_KEYS = new Set([
+  'PATH',
+  'IFS',
+  'ENV',
+  'CDPATH',
+  'BASH_ENV',
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
+  'LD_AUDIT',
   'DYLD_INSERT_LIBRARIES',
   'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'DYLD_FALLBACK_LIBRARY_PATH',
   'NODE_OPTIONS',
+  'NODE_PATH',
   'PYTHONSTARTUP',
-  'BASH_ENV',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PERL5OPT',
+  'RUBYOPT',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+  'OPENSSL_CONF',
+  'GCONV_PATH',
 ]);
 
 const SAFE_OS_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'SystemRoot'];
@@ -129,10 +145,19 @@ export class PasswordOneBroker {
     // Collect all referenced secret handles across url, query, headers, body, and structured auth
     const referencedAliases = new Set<string>();
     for (const a of extractSecretAliasesFromText(req.url)) referencedAliases.add(a);
-    for (const v of Object.values(req.query ?? {})) {
-      for (const a of extractSecretAliasesFromText(v)) referencedAliases.add(a);
+    for (const [qk, qv] of Object.entries(req.query ?? {})) {
+      if (typeof qv !== 'string') {
+        throw new PasswordOneError('INVALID_INPUT', `Query parameter "${qk}" value must be a string`);
+      }
+      if (extractSecretAliasesFromText(qk).length > 0) {
+        throw new PolicyViolationError('Secret handles cannot be placed inside HTTP query parameter names');
+      }
+      for (const a of extractSecretAliasesFromText(qv)) referencedAliases.add(a);
     }
     for (const [hk, hv] of Object.entries(req.headers ?? {})) {
+      if (typeof hv !== 'string') {
+        throw new PasswordOneError('INVALID_INPUT', `HTTP header "${hk}" value must be a string`);
+      }
       if (extractSecretAliasesFromText(hk).length > 0) {
         throw new PolicyViolationError('Secret handles cannot be placed inside HTTP header names');
       }
@@ -142,6 +167,18 @@ export class PasswordOneBroker {
       for (const a of extractSecretAliasesFromText(req.body)) referencedAliases.add(a);
     }
     if (req.auth) {
+      if (req.auth.type === 'header' && extractSecretAliasesFromText(req.auth.headerName).length > 0) {
+        throw new PolicyViolationError('Secret handles cannot be placed inside HTTP header names');
+      }
+      if (req.auth.type === 'query' && extractSecretAliasesFromText(req.auth.paramName).length > 0) {
+        throw new PolicyViolationError('Secret handles cannot be placed inside HTTP query parameter names');
+      }
+      if (req.auth.type === 'basic') {
+        for (const a of extractSecretAliasesFromText(req.auth.username)) referencedAliases.add(a);
+      }
+      if (req.auth.type === 'header' && req.auth.prefix) {
+        for (const a of extractSecretAliasesFromText(req.auth.prefix)) referencedAliases.add(a);
+      }
       for (const a of extractSecretAliasesFromText(req.auth.secret)) referencedAliases.add(a);
     }
 
@@ -215,7 +252,7 @@ export class PasswordOneBroker {
       }
     }
 
-    // Resolve and verify policy + AAD + lease for every referenced secret
+    // Phase 1: Resolve and verify policy + AAD + grant eligibility for every referenced secret BEFORE consuming any grant
     const resolvedSecrets = new Map<string, ResolvedSecretRecord>();
     const plaintextMap = new Map<string, string>();
 
@@ -282,7 +319,7 @@ export class PasswordOneBroker {
 
       if (req.grantId) {
         try {
-          this.#vault.consumeGrant({
+          this.#vault.validateGrant({
             grantId: req.grantId,
             alias,
             agentId: req.agentId,
@@ -308,9 +345,41 @@ export class PasswordOneBroker {
       plaintextMap.set(alias, record.plaintext);
     }
 
+    // Phase 2: Atomically consume validated grants only after all secrets pass policy checks
+    if (req.grantId) {
+      for (const alias of referencedAliases) {
+        try {
+          this.#vault.consumeGrant({
+            grantId: req.grantId,
+            alias,
+            agentId: req.agentId,
+            tool: 'http',
+            targetHost: preCheckUrl.hostname,
+          });
+        } catch (err) {
+          this.#vault.appendAudit({
+            action: 'HTTP_DENY',
+            alias,
+            agentId: req.agentId ?? null,
+            grantId: req.grantId,
+            toolName: 'http',
+            target: preCheckUrl.href,
+            decision: 'DENY',
+            reason: err instanceof Error ? err.message : 'Grant consumption failed',
+          });
+          throw err;
+        }
+      }
+    }
+
     // Build initial request with JIT secret injection
     const targetUrl = new URL(replaceHandlesInText(req.url, plaintextMap));
     const secretQueryKeys = new Set<string>();
+    for (const [qk, qv] of preCheckUrl.searchParams.entries()) {
+      if (extractSecretAliasesFromText(qv).length > 0) {
+        secretQueryKeys.add(qk);
+      }
+    }
     for (const [qk, qv] of Object.entries(req.query ?? {})) {
       if (extractSecretAliasesFromText(qv).length > 0) {
         secretQueryKeys.add(qk);
@@ -334,11 +403,12 @@ export class PasswordOneBroker {
         injectedHeaders['Authorization'] = `Bearer ${resolvedAuthSecret}`;
         secretHeaderNames.add('authorization');
       } else if (req.auth.type === 'basic') {
-        const b64 = Buffer.from(`${req.auth.username}:${resolvedAuthSecret}`, 'utf8').toString('base64');
+        const resolvedAuthUser = replaceHandlesInText(req.auth.username, plaintextMap);
+        const b64 = Buffer.from(`${resolvedAuthUser}:${resolvedAuthSecret}`, 'utf8').toString('base64');
         injectedHeaders['Authorization'] = `Basic ${b64}`;
         secretHeaderNames.add('authorization');
       } else if (req.auth.type === 'header') {
-        const prefix = req.auth.prefix ?? '';
+        const prefix = req.auth.prefix ? replaceHandlesInText(req.auth.prefix, plaintextMap) : '';
         injectedHeaders[req.auth.headerName] = `${prefix}${resolvedAuthSecret}`;
         secretHeaderNames.add(req.auth.headerName.toLowerCase());
       } else if (req.auth.type === 'query') {
@@ -450,6 +520,42 @@ export class PasswordOneBroker {
             }
           }
 
+          // Also strip any reflected plaintext secret from redirect query params,
+          // and block cross-origin redirects carrying secret material in target hostname/path
+          let decodedNextPath = nextUrl.pathname;
+          try {
+            decodedNextPath = decodeURIComponent(nextUrl.pathname);
+          } catch {
+            // keep raw pathname if malformed percent-encoding
+          }
+          for (const secretVal of plaintextMap.values()) {
+            if (
+              nextUrl.hostname.includes(secretVal) ||
+              nextUrl.pathname.includes(secretVal) ||
+              decodedNextPath.includes(secretVal)
+            ) {
+              this.#vault.appendAudit({
+                action: 'REDIRECT_BLOCK',
+                alias: Array.from(resolvedSecrets.keys())[0] ?? null,
+                agentId: req.agentId ?? null,
+                grantId: req.grantId ?? null,
+                toolName: 'http',
+                target: `${currentUrl.origin} -> ${nextUrl.origin}`,
+                decision: 'DENY',
+                reason: `Blocked cross-origin ${rawRes.statusCode} redirect carrying secret material in target URL authority/path`,
+              });
+              throw new PolicyViolationError(
+                `Cross-origin ${rawRes.statusCode} redirect carrying secret material in target URL blocked`
+              );
+            }
+            for (const [k, v] of Array.from(nextUrl.searchParams.entries())) {
+              if (v.includes(secretVal)) {
+                nextUrl.searchParams.delete(k);
+                strippedCredentials = true;
+              }
+            }
+          }
+
           if (bodyHadSecrets) {
             currentBody = undefined;
             strippedCredentials = true;
@@ -486,16 +592,35 @@ export class PasswordOneBroker {
         hop += 1;
       }
 
-      // Scrub response headers, finalUrl, and body before returning to caller / LLM context
+      // Scrub response headers, finalUrl, redirect trail, and body before returning to caller / LLM context
       const activeSecrets = this.#vault.collectActiveSecretsForScrubber();
       const bodyScrub = this.#scrubber.scrub(rawRes.body, activeSecrets);
       const headerScrub = this.#scrubber.scrubHeaders(rawRes.headers, activeSecrets);
       const urlScrub = this.#scrubber.scrub(currentUrl.href, activeSecrets);
 
+      let redirectRedactions = 0;
+      const redirectRedactedAliases: string[] = [];
+      const scrubbedRedirects: RedirectHopRecord[] = redirects.map((hopRec) => {
+        const fromScrub = this.#scrubber.scrub(hopRec.fromUrl, activeSecrets);
+        const toScrub = this.#scrubber.scrub(hopRec.toUrl, activeSecrets);
+        redirectRedactions += fromScrub.redactionsCount + toScrub.redactionsCount;
+        redirectRedactedAliases.push(...fromScrub.redactedAliases, ...toScrub.redactedAliases);
+        return {
+          ...hopRec,
+          fromUrl: fromScrub.scrubbedText,
+          toUrl: toScrub.scrubbedText,
+        };
+      });
+
       const totalRedactions =
-        bodyScrub.redactionsCount + headerScrub.redactionsCount + urlScrub.redactionsCount;
+        bodyScrub.redactionsCount + headerScrub.redactionsCount + urlScrub.redactionsCount + redirectRedactions;
       const redactedAliases = Array.from(
-        new Set([...bodyScrub.redactedAliases, ...headerScrub.redactedAliases, ...urlScrub.redactedAliases])
+        new Set([
+          ...bodyScrub.redactedAliases,
+          ...headerScrub.redactedAliases,
+          ...urlScrub.redactedAliases,
+          ...redirectRedactedAliases,
+        ])
       ).sort();
 
       const primaryAlias = Array.from(resolvedSecrets.keys())[0] ?? null;
@@ -512,7 +637,7 @@ export class PasswordOneBroker {
         metadata: {
           referencedAliases: Array.from(resolvedSecrets.keys()),
           statusCode: rawRes.statusCode,
-          redirectsCount: redirects.length,
+          redirectsCount: scrubbedRedirects.length,
           redactedAliases,
         },
       });
@@ -539,7 +664,7 @@ export class PasswordOneBroker {
         headers: headerScrub.headers,
         body: bodyScrub.scrubbedText,
         finalUrl: urlScrub.scrubbedText,
-        redirects,
+        redirects: scrubbedRedirects,
         redactionsCount: totalRedactions,
         redactedAliases,
         durationMs: Number((performance.now() - t0).toFixed(3)),
@@ -582,41 +707,50 @@ export class PasswordOneBroker {
       }
 
       const reqFn = params.url.protocol === 'https:' ? httpsRequest : httpRequest;
-      const clientReq = reqFn(
-        {
-          protocol: params.url.protocol,
-          hostname: connectHostname,
-          port: connectPort,
-          method: params.method,
-          path: `${params.url.pathname}${params.url.search}`,
-          headers: outgoingHeaders,
-          timeout: params.timeoutMs,
-        },
-        (res: IncomingMessage) => {
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer | string) => {
-            chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
-          });
-          res.on('end', () => {
-            const flatHeaders: Record<string, string> = {};
-            for (const [k, v] of Object.entries(res.headers)) {
-              if (Array.isArray(v)) {
-                flatHeaders[k.toLowerCase()] = v.join(', ');
-              } else if (typeof v === 'string') {
-                flatHeaders[k.toLowerCase()] = v;
-              }
-            }
-            resolve({
-              statusCode: res.statusCode ?? 0,
-              headers: flatHeaders,
-              body: Buffer.concat(chunks).toString('utf8'),
+      let clientReq: ReturnType<typeof httpRequest>;
+      try {
+        clientReq = reqFn(
+          {
+            protocol: params.url.protocol,
+            hostname: connectHostname,
+            port: connectPort,
+            method: params.method,
+            path: `${params.url.pathname}${params.url.search}`,
+            headers: outgoingHeaders,
+            timeout: params.timeoutMs,
+          },
+          (res: IncomingMessage) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer | string) => {
+              chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
             });
-          });
-          res.on('error', (err: Error) => {
-            reject(new PasswordOneError('UPSTREAM_ERROR', `Upstream response error: ${err.message}`, 502));
-          });
-        }
-      );
+            res.on('end', () => {
+              const flatHeaders: Record<string, string> = {};
+              for (const [k, v] of Object.entries(res.headers)) {
+                if (Array.isArray(v)) {
+                  flatHeaders[k.toLowerCase()] = v.join(', ');
+                } else if (typeof v === 'string') {
+                  flatHeaders[k.toLowerCase()] = v;
+                }
+              }
+              resolve({
+                statusCode: res.statusCode ?? 0,
+                headers: flatHeaders,
+                body: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+            res.on('error', (err: Error) => {
+              const safeMsg = this.#scrubber.scrub(err.message, this.#vault.collectActiveSecretsForScrubber()).scrubbedText;
+              reject(new PasswordOneError('UPSTREAM_ERROR', `Upstream response error: ${safeMsg}`, 502));
+            });
+          }
+        );
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : 'Invalid outbound HTTP request';
+        const safeMsg = this.#scrubber.scrub(rawMsg, this.#vault.collectActiveSecretsForScrubber()).scrubbedText;
+        reject(new PasswordOneError('INVALID_INPUT', `Outbound HTTP request rejected: ${safeMsg}`, 400));
+        return;
+      }
 
       clientReq.setTimeout(params.timeoutMs, () => {
         clientReq.destroy(new Error(`HTTP request timed out after ${params.timeoutMs}ms`));
@@ -673,8 +807,14 @@ export class PasswordOneBroker {
     }
 
     for (const [envKey, envVal] of Object.entries(req.secretEnv ?? {})) {
+      if (typeof envVal !== 'string') {
+        throw new PasswordOneError('INVALID_INPUT', `secretEnv "${envKey}" value must be a string`);
+      }
       if (FORBIDDEN_INJECT_ENV_KEYS.has(envKey.toUpperCase())) {
         throw new PolicyViolationError(`Dynamic linker / runtime hijack variable "${envKey}" is forbidden`);
+      }
+      if (extractSecretAliasesFromText(envKey).length > 0) {
+        throw new PolicyViolationError('Secret handles cannot be placed inside environment variable names');
       }
       const extracted = extractSecretAliasesFromText(envVal);
       if (extracted.length === 0) {
@@ -685,15 +825,36 @@ export class PasswordOneBroker {
       }
     }
 
-    for (const envKey of Object.keys(req.env ?? {})) {
+    for (const [envKey, envVal] of Object.entries(req.env ?? {})) {
+      if (typeof envVal !== 'string') {
+        throw new PasswordOneError('INVALID_INPUT', `env "${envKey}" value must be a string`);
+      }
       if (FORBIDDEN_INJECT_ENV_KEYS.has(envKey.toUpperCase())) {
         throw new PolicyViolationError(`Dynamic linker / runtime hijack variable "${envKey}" is forbidden`);
+      }
+      if (
+        extractSecretAliasesFromText(envKey).length > 0 ||
+        extractSecretAliasesFromText(envVal).length > 0
+      ) {
+        this.#vault.appendAudit({
+          action: 'EXEC_DENY',
+          agentId: req.agentId ?? null,
+          grantId: req.grantId ?? null,
+          toolName: 'exec',
+          target: cmdBase,
+          decision: 'DENY',
+          reason: `Rejected secret handle in non-secret env "${envKey}" (must use secretEnv)`,
+        });
+        throw new PolicyViolationError(
+          `Secret handles are forbidden inside non-secret "env" ("${envKey}"); use "secretEnv" when policy permits allowEnvInjection`
+        );
       }
     }
 
     const allAliases = new Set<string>([...envAliases, ...argAliases]);
     const plaintextMap = new Map<string, string>();
 
+    // Phase 1: Validate all referenced secrets, policies, and grant eligibility BEFORE consuming grants
     for (const alias of allAliases) {
       const record = this.#vault.resolveSecretForBroker(alias);
       const { policy } = record.metadata;
@@ -712,7 +873,7 @@ export class PasswordOneBroker {
         throw new PolicyViolationError(`Secret "${alias}" does not permit "exec" subprocess execution`);
       }
 
-      if (policy.allowedCommands.length > 0 && !policy.allowedCommands.includes(cmdBase)) {
+      if (policy.allowedCommands.length === 0 || !policy.allowedCommands.includes(cmdBase)) {
         this.#vault.appendAudit({
           action: 'EXEC_DENY',
           alias,
@@ -757,7 +918,7 @@ export class PasswordOneBroker {
 
       if (req.grantId) {
         try {
-          this.#vault.consumeGrant({
+          this.#vault.validateGrant({
             grantId: req.grantId,
             alias,
             agentId: req.agentId,
@@ -781,6 +942,32 @@ export class PasswordOneBroker {
       plaintextMap.set(alias, record.plaintext);
     }
 
+    // Phase 2: Consume validated grants only after all secrets pass policy checks
+    if (req.grantId) {
+      for (const alias of allAliases) {
+        try {
+          this.#vault.consumeGrant({
+            grantId: req.grantId,
+            alias,
+            agentId: req.agentId,
+            tool: 'exec',
+          });
+        } catch (err) {
+          this.#vault.appendAudit({
+            action: 'EXEC_DENY',
+            alias,
+            agentId: req.agentId ?? null,
+            grantId: req.grantId,
+            toolName: 'exec',
+            target: cmdBase,
+            decision: 'DENY',
+            reason: err instanceof Error ? err.message : 'Grant consumption failed',
+          });
+          throw err;
+        }
+      }
+    }
+
     // Construct clean-room minimal environment (never inherit ambient host secrets!)
     const sterileEnv: Record<string, string> = {};
     for (const k of SAFE_OS_ENV_KEYS) {
@@ -788,7 +975,7 @@ export class PasswordOneBroker {
       if (val !== undefined) sterileEnv[k] = val;
     }
     for (const [k, v] of Object.entries(req.env ?? {})) {
-      sterileEnv[k] = replaceHandlesInText(v, plaintextMap);
+      sterileEnv[k] = v;
     }
     for (const [k, rawRef] of Object.entries(req.secretEnv ?? {})) {
       const extracted = extractSecretAliasesFromText(rawRef);

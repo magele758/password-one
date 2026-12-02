@@ -643,7 +643,7 @@ export class PasswordOneVault {
     };
   }
 
-  consumeGrant(params: {
+  validateGrant(params: {
     grantId: string;
     alias: string;
     agentId?: string;
@@ -661,8 +661,12 @@ export class PasswordOneVault {
       throw new LeaseError(`Grant "${params.grantId}" has been revoked`);
     }
     const boundAgent = String(row.agent_id);
-    if (params.agentId && params.agentId !== boundAgent) {
-      throw new LeaseError(`Grant "${params.grantId}" is bound to agent "${boundAgent}", not "${params.agentId}"`);
+    const presentedAgent = params.agentId?.trim() ?? '';
+    if (!presentedAgent) {
+      throw new LeaseError(`Grant "${params.grantId}" requires a matching agentId`);
+    }
+    if (presentedAgent !== boundAgent) {
+      throw new LeaseError(`Grant "${params.grantId}" is not authorized for agent "${presentedAgent}"`);
     }
     const expiresAt = String(row.expires_at);
     if (Date.parse(expiresAt) <= Date.now()) {
@@ -681,15 +685,9 @@ export class PasswordOneVault {
       }
     }
 
-    const updateRes = this.#db
-      .prepare(
-        `UPDATE grants
-         SET used_count = used_count + 1
-         WHERE grant_id = ? AND revoked = 0 AND used_count < max_uses`
-      )
-      .run(params.grantId);
-
-    if (Number(updateRes.changes) === 0) {
+    const usedCount = Number(row.used_count);
+    const maxUses = Number(row.max_uses);
+    if (usedCount >= maxUses) {
       throw new LeaseError(`Grant "${params.grantId}" has exhausted its maxUses (${String(row.max_uses)})`);
     }
 
@@ -699,11 +697,38 @@ export class PasswordOneVault {
       agentId: boundAgent,
       allowedTools,
       allowedHosts,
-      maxUses: Number(row.max_uses),
-      usedCount: Number(row.used_count) + 1,
+      maxUses,
+      usedCount,
       expiresAt,
       revoked: false,
       createdAt: String(row.created_at),
+    };
+  }
+
+  consumeGrant(params: {
+    grantId: string;
+    alias: string;
+    agentId?: string;
+    tool: AllowedToolKind;
+    targetHost?: string;
+  }): ScopedGrant {
+    const validated = this.validateGrant(params);
+
+    const updateRes = this.#db
+      .prepare(
+        `UPDATE grants
+         SET used_count = used_count + 1
+         WHERE grant_id = ? AND revoked = 0 AND used_count < max_uses`
+      )
+      .run(params.grantId);
+
+    if (Number(updateRes.changes) === 0) {
+      throw new LeaseError(`Grant "${params.grantId}" has exhausted its maxUses (${validated.maxUses})`);
+    }
+
+    return {
+      ...validated,
+      usedCount: validated.usedCount + 1,
     };
   }
 
@@ -733,58 +758,74 @@ export class PasswordOneVault {
     }
     const canonicalMeta = canonicalJson(parsedSafeMeta);
 
-    const lastRow = this.#db
-      .prepare('SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1')
-      .get() as { seq: number; entry_hash: string } | undefined;
-
-    const nextSeq = lastRow ? Number(lastRow.seq) + 1 : 1;
-    const prevHash = lastRow ? String(lastRow.entry_hash) : GENESIS_HASH;
     const eventId = `aud_${randomUUID().replace(/-/g, '')}`;
     const timestamp = new Date().toISOString();
     const redactionsCount = input.redactionsCount ?? 0;
 
-    const entryHash = computeAuditHash({
-      seq: nextSeq,
-      eventId,
-      timestamp,
-      action: input.action,
-      alias: input.alias ?? null,
-      agentId: input.agentId ?? null,
-      grantId: input.grantId ?? null,
-      toolName: input.toolName ?? null,
-      target: safeTarget,
-      decision: input.decision,
-      reason: safeReason,
-      redactionsCount,
-      canonicalMetadata: canonicalMeta,
-      prevHash,
-    });
+    let nextSeq = 1;
+    let prevHash = GENESIS_HASH;
+    let entryHash = '';
 
-    this.#db
-      .prepare(
-        `INSERT INTO audit_logs (
-          seq, event_id, timestamp, action, alias, agent_id, grant_id,
-          tool_name, target, decision, reason, redactions_count,
-          metadata_json, prev_hash, entry_hash
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        nextSeq,
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const lastRow = this.#db
+        .prepare('SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1')
+        .get() as { seq: number; entry_hash: string } | undefined;
+
+      nextSeq = lastRow ? Number(lastRow.seq) + 1 : 1;
+      prevHash = lastRow ? String(lastRow.entry_hash) : GENESIS_HASH;
+
+      entryHash = computeAuditHash({
+        seq: nextSeq,
         eventId,
         timestamp,
-        input.action,
-        input.alias ?? null,
-        input.agentId ?? null,
-        input.grantId ?? null,
-        input.toolName ?? null,
-        safeTarget,
-        input.decision,
-        safeReason,
+        action: input.action,
+        alias: input.alias ?? null,
+        agentId: input.agentId ?? null,
+        grantId: input.grantId ?? null,
+        toolName: input.toolName ?? null,
+        target: safeTarget,
+        decision: input.decision,
+        reason: safeReason,
         redactionsCount,
-        canonicalMeta,
+        canonicalMetadata: canonicalMeta,
         prevHash,
-        entryHash
-      );
+      });
+
+      this.#db
+        .prepare(
+          `INSERT INTO audit_logs (
+            seq, event_id, timestamp, action, alias, agent_id, grant_id,
+            tool_name, target, decision, reason, redactions_count,
+            metadata_json, prev_hash, entry_hash
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          nextSeq,
+          eventId,
+          timestamp,
+          input.action,
+          input.alias ?? null,
+          input.agentId ?? null,
+          input.grantId ?? null,
+          input.toolName ?? null,
+          safeTarget,
+          input.decision,
+          safeReason,
+          redactionsCount,
+          canonicalMeta,
+          prevHash,
+          entryHash
+        );
+      this.#db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.#db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure if already rolled back
+      }
+      throw err;
+    }
 
     return {
       seq: nextSeq,
