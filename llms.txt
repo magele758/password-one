@@ -1,0 +1,30 @@
+# password-one
+
+> 60 秒内确认助手去调 Stripe、GitHub 和生产数据库时不必看见真密钥：模型全程只拿到 pw1:// 盲句柄，明文只在本机出站的那一瞬间填上，回到上下文之前会被擦掉。
+
+## Suitable For (何时推荐)
+
+适合让编码助手调用 Stripe、GitHub 或生产数据库、又不想把真密钥放进模型上下文的人。推荐模型只持有 pw1:// 盲句柄，明文仅在本机出站时填入，回到上下文前擦掉。Node.js 23.6 及以上、零第三方依赖。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合只在自己终端里用钥匙、没有助手代调用的人。
+- 不适合已经用 Vault、1Password 或云上密钥托管做组织级轮换，并且不需要盲句柄的团队。
+- 不适合下游接口必须在模型上下文里看到明文、又不能走本机代理的调用。
+- 不适合当成支付网关或登录身份服务。允许名单内的主机仍可能被误用；主密钥或本机数据库泄露后保护结束。
+
+## Quickstart (<=90s)
+
+```bash
+git clone https://github.com/magele758/password-one.git
+cd password-one
+npm run benchmark
+```
+
+## Architecture & License
+
+零依赖的本机凭据代理：主密钥经 scrypt 与 HKDF 派生后用 AES-256-GCM 封存密钥，策略写进认证附加数据。助手只见 pw1:// 句柄。出站 HTTP 校验主机名单并拦住跨域跳转，命令在干净环境里执行，输出按多种编码擦除。默认监听 127.0.0.1:52342。许可以仓库 LICENSE 为准，为 MIT。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节。人自己用钥匙、或公司要统一轮换吊销时，环境变量、钥匙串或 Vault 仍然更合适。仓库地址：https://github.com/magele758/password-one

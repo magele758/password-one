@@ -1,10 +1,42 @@
-# Password One (`@opc/password-one`)
+# password-one — 助手能调生产接口，手里没有真密钥
 
-**Zero-Knowledge Policy-Bound Blind Credential Broker & 6-Encoding Output Scrubber for AI Agents.**
+60 秒内确认助手去调 Stripe、GitHub 和生产数据库时不必看见真密钥：模型全程只拿到 pw1:// 盲句柄，明文只在本机出站的那一瞬间填上，回到上下文之前会被擦掉。
 
-> LLMs never need to see plaintext passwords, API keys, private keys, or database DSNs—credentials belong strictly to the **outbound transport boundary** for milliseconds, and tool outputs (`stdout`, `stderr`, HTTP bodies, debug headers) must never echo secrets back into the LLM context window.
+## 90 秒快速体验
 
-Built with **zero external runtime dependencies** on Node.js native TypeScript (`node:crypto`, `node:sqlite`, `node:http`, `node:child_process`, `node:test`).
+需要 Node.js 23.6 或更高。没有第三方依赖，不必安装额外包。这条基准不需要真实的 Stripe 密钥。
+
+```bash
+git clone https://github.com/magele758/password-one.git
+cd password-one
+npm run benchmark
+```
+
+可选：`npm test`，或 `npm run demo`。下文红蓝表是仓库记录的 Node v26.7.0 结果，换机器请重跑 benchmark。
+
+## 诚实对比（/vs）
+
+| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+| --- | --- | --- |
+| 助手要调 Stripe、GitHub 或生产库，又怕提示词注入把钥匙抄走 | 模型只拿 pw1:// 句柄。S1–S7 防守 7/7，上下文泄露 0 次，授权流程 S8 仍是 100% | 环境变量直给：防守 0/7，泄露 5 次。简陋字符串替换：防守 1/7，遇到跳转或编码回显仍泄露 3 次 |
+| 人自己在终端用一把钥匙，没有助手代调用 | 多一层句柄和本机代理 | 环境变量或系统钥匙串更合适 |
+| 公司要统一轮换、吊销和跨团队审计 | 本机数据库加主密钥，机器被拿走保护就结束 | Vault、1Password 或云上的密钥托管更合适 |
+| 下游接口要求把明文放进模型能看见的上下文 | 做不到，明文只在出站那一瞬间出现 | 继续把密钥交给调用方 |
+
+## 不适用边界（When Not to Use）
+
+- 不适合只在自己终端里用钥匙、没有助手代调用的人。
+- 不适合已经用 Vault、1Password 或云上密钥托管做组织级轮换和吊销，并且不需要盲句柄的团队。
+- 不适合下游接口必须在模型上下文里看到明文、又不能走本机代理的调用。
+- 已知限制：允许名单里的主机仍可能被误用。主密钥或本机数据库一旦泄露，保护结束。回环地址在未设置主密钥时会退回开发用默认密钥；绑定到非回环地址时会拒绝空的或默认主密钥。这不是支付网关，也不是登录身份服务。
+
+## 实机演示与验证
+
+仓库没有截图。60 秒体验运行 `npm run benchmark`（真实脚本：`node src/cli.ts benchmark`），不需要真实 Stripe 密钥。也可以 `npm run demo`。
+
+仓库记录的 Node v26.7.0 结果：password_one 对 S1–S7 防守 7/7，模型侧密钥暴露 0 次，授权流程 S8 成功率 100%，解密加策略校验均值约 37.6 微秒（p50 33.4），2 KB 擦除均值约 73.1 微秒（p50 69.1）。请在本机重跑 benchmark 核对。
+
+桥接尖刀：`password-one`
 
 ---
 
