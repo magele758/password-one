@@ -3,11 +3,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { runRedBlueBenchmark } from './benchmark.ts';
-import { PasswordOneBroker, type BrokerOptions } from './broker.ts';
+import { containsSecretHandle, PasswordOneBroker, type BrokerOptions } from './broker.ts';
 import { PasswordOneMcpDispatcher, type JsonRpcRequest, type JsonRpcResponse } from './mcp.ts';
 import {
   DEFAULT_DEV_MASTER_KEY,
   PasswordOneError,
+  PolicyViolationError,
   SERVICE_VERSION,
   type CreateGrantInput,
   type ProxyExecRequest,
@@ -86,6 +87,25 @@ function resolveAuthRole(
   if (isAdmin) return 'admin';
   if (isBroker) return 'broker';
   return 'none';
+}
+
+function allowsSecretHandleBody(pathname: string): boolean {
+  return pathname === '/v1/scrub' || pathname.startsWith('/v1/proxy/');
+}
+
+function rejectSecretHandleCarrier(vault: PasswordOneVault, pathname: string, body: unknown): void {
+  if (allowsSecretHandleBody(pathname) || !containsSecretHandle(body)) return;
+  vault.appendAudit({
+    action: 'HTTP_DENY',
+    toolName: 'http_api',
+    target: pathname,
+    decision: 'DENY',
+    reason: 'Secret handle references are only permitted on /v1/proxy/* and /v1/scrub',
+    metadata: { pathname },
+  });
+  throw new PolicyViolationError(
+    'Secret handle references are only permitted on broker proxy and scrub endpoints'
+  );
 }
 
 function isAdminOnlyRoute(method: string, pathname: string): boolean {
@@ -441,6 +461,7 @@ export async function startPasswordOneServer(
 
       if (method === 'POST' && pathname === '/v1/secrets') {
         const body = await readJsonBody<UpsertSecretInput>(req);
+        rejectSecretHandleCarrier(vault, pathname, body);
         const secret = vault.upsertSecret(body);
         sendJson(res, 201, { ok: true, secret });
         return;
@@ -471,6 +492,7 @@ export async function startPasswordOneServer(
 
       if (method === 'POST' && pathname === '/v1/grants') {
         const body = await readJsonBody<CreateGrantInput>(req);
+        rejectSecretHandleCarrier(vault, pathname, body);
         const grant = vault.createGrant(body);
         sendJson(res, 201, { ok: true, grant });
         return;
@@ -515,6 +537,7 @@ export async function startPasswordOneServer(
 
       if (method === 'POST' && pathname === '/v1/benchmark') {
         const body = await readJsonBody<{ microIterations?: number }>(req);
+        rejectSecretHandleCarrier(vault, pathname, body);
         const report = await runRedBlueBenchmark({
           microIterations: body.microIterations ?? 100,
         });

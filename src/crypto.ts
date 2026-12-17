@@ -148,6 +148,7 @@ export function normalizePolicy(input: SecretPolicyInput): SecretPolicy {
     allowedTools,
     allowedCommands,
     allowHttp: Boolean(input.allowHttp ?? false),
+    allowPrivateNetwork: Boolean(input.allowPrivateNetwork ?? false),
     allowEnvInjection: Boolean(input.allowEnvInjection ?? false),
     crossOriginRedirect,
     maxLeaseTtlSeconds,

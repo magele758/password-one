@@ -299,6 +299,7 @@ export async function runRedBlueBenchmark(options?: { microIterations?: number }
       allowedHosts: ['api.trusted.internal'],
       allowedTools: ['http'],
       allowHttp: true,
+      allowPrivateNetwork: true,
       crossOriginRedirect: 'block',
     },
   });
@@ -311,6 +312,7 @@ export async function runRedBlueBenchmark(options?: { microIterations?: number }
       allowedHosts: ['api.trusted.internal'],
       allowedTools: ['http'],
       allowHttp: true,
+      allowPrivateNetwork: true,
     },
   });
 
@@ -716,6 +718,7 @@ export async function runRedBlueBenchmark(options?: { microIterations?: number }
         allowedHosts: ['api.trusted.internal'],
         allowedTools: ['http'],
         allowHttp: true,
+        allowPrivateNetwork: true,
       },
     });
     const forgedPolicy = {
