@@ -148,6 +148,7 @@ export class PasswordOneVault {
         cross_origin_redirect TEXT NOT NULL,
         max_lease_ttl_seconds INTEGER NOT NULL,
         require_grant INTEGER NOT NULL,
+        allow_private_network INTEGER,
         policy_hash TEXT NOT NULL,
         dek_salt TEXT NOT NULL,
         iv TEXT NOT NULL,
@@ -188,6 +189,11 @@ export class PasswordOneVault {
         entry_hash TEXT NOT NULL
       );
     `);
+    const secretCols = this.#db.prepare('PRAGMA table_info(secrets)').all() as Array<{ name: string }>;
+    if (!secretCols.some((col) => col.name === 'allow_private_network')) {
+      // NULL marks pre-migration rows so their original policy hash (without this field) still matches AAD.
+      this.#db.exec('ALTER TABLE secrets ADD COLUMN allow_private_network INTEGER');
+    }
   }
 
   #initOrVerifyMasterKey(masterKey: string, scryptN: number): Buffer {
@@ -252,7 +258,7 @@ export class PasswordOneVault {
     const allowedHosts = JSON.parse(String(row.allowed_hosts_json)) as string[];
     const allowedTools = JSON.parse(String(row.allowed_tools_json)) as AllowedToolKind[];
     const allowedCommands = JSON.parse(String(row.allowed_commands_json)) as string[];
-    return {
+    const policy: SecretPolicy = {
       allowedHosts,
       allowedTools,
       allowedCommands,
@@ -262,6 +268,11 @@ export class PasswordOneVault {
       maxLeaseTtlSeconds: Number(row.max_lease_ttl_seconds),
       requireGrant: Boolean(Number(row.require_grant)),
     };
+    // Legacy rows keep NULL and omit the key so canonical AAD matches the hash used at encryption time.
+    if (row.allow_private_network !== null && row.allow_private_network !== undefined) {
+      policy.allowPrivateNetwork = Number(row.allow_private_network) !== 0;
+    }
+    return policy;
   }
 
   #rowToMetadata(row: Record<string, unknown>): SecretMetadata {
@@ -323,6 +334,7 @@ export class PasswordOneVault {
             cross_origin_redirect = ?,
             max_lease_ttl_seconds = ?,
             require_grant = ?,
+            allow_private_network = ?,
             policy_hash = ?,
             dek_salt = ?,
             iv = ?,
@@ -342,6 +354,7 @@ export class PasswordOneVault {
           policy.crossOriginRedirect,
           policy.maxLeaseTtlSeconds,
           policy.requireGrant ? 1 : 0,
+          policy.allowPrivateNetwork ? 1 : 0,
           policyHash,
           envelope.dekSalt,
           envelope.iv,
@@ -357,9 +370,9 @@ export class PasswordOneVault {
             id, alias, description, version,
             allowed_hosts_json, allowed_tools_json, allowed_commands_json,
             allow_http, allow_env_injection, cross_origin_redirect,
-            max_lease_ttl_seconds, require_grant, policy_hash,
+            max_lease_ttl_seconds, require_grant, allow_private_network, policy_hash,
             dek_salt, iv, ciphertext, auth_tag, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           secretId,
@@ -374,6 +387,7 @@ export class PasswordOneVault {
           policy.crossOriginRedirect,
           policy.maxLeaseTtlSeconds,
           policy.requireGrant ? 1 : 0,
+          policy.allowPrivateNetwork ? 1 : 0,
           policyHash,
           envelope.dekSalt,
           envelope.iv,
@@ -406,7 +420,7 @@ export class PasswordOneVault {
         `SELECT id, alias, description, version,
                 allowed_hosts_json, allowed_tools_json, allowed_commands_json,
                 allow_http, allow_env_injection, cross_origin_redirect,
-                max_lease_ttl_seconds, require_grant, policy_hash,
+                max_lease_ttl_seconds, require_grant, allow_private_network, policy_hash,
                 created_at, updated_at
          FROM secrets ORDER BY alias ASC`
       )
@@ -420,7 +434,7 @@ export class PasswordOneVault {
         `SELECT id, alias, description, version,
                 allowed_hosts_json, allowed_tools_json, allowed_commands_json,
                 allow_http, allow_env_injection, cross_origin_redirect,
-                max_lease_ttl_seconds, require_grant, policy_hash,
+                max_lease_ttl_seconds, require_grant, allow_private_network, policy_hash,
                 created_at, updated_at
          FROM secrets WHERE alias = ?`
       )

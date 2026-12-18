@@ -16,6 +16,12 @@ export interface SecretPolicyInput {
   allowedCommands?: string[];
   /** Allow plain HTTP (default false; enable only for loopback / test environments) */
   allowHttp?: boolean;
+  /**
+   * Allow RFC1918, CGNAT, and loopback destinations after DNS resolution.
+   * Default false. Link-local, cloud metadata, unspecified, and multicast
+   * addresses stay blocked even when this is true. Omitted on legacy rows.
+   */
+  allowPrivateNetwork?: boolean;
   /** Allow injecting secret into subprocess environment variables */
   allowEnvInjection?: boolean;
   /** Behavior when an upstream HTTP response attempts a cross-origin 3xx redirect */
@@ -31,6 +37,11 @@ export interface SecretPolicy {
   allowedTools: AllowedToolKind[];
   allowedCommands: string[];
   allowHttp: boolean;
+  /**
+   * Present on policies normalized by this version. Missing on legacy vault
+   * rows so their pre-existing AAD/policy hash stays valid; treat missing as false.
+   */
+  allowPrivateNetwork?: boolean;
   allowEnvInjection: boolean;
   crossOriginRedirect: CrossOriginRedirectMode;
   maxLeaseTtlSeconds: number;

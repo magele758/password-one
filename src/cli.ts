@@ -104,6 +104,7 @@ async function runDemo(): Promise<void> {
         allowedHosts: ['api.stripe.internal'],
         allowedTools: ['http'],
         allowHttp: true,
+        allowPrivateNetwork: true,
         requireGrant: true,
       },
     });

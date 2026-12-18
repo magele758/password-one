@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { basename } from 'node:path';
@@ -19,6 +20,8 @@ import { hostMatchesAny, PasswordOneVault, type ResolvedSecretRecord } from './v
 
 const PLACEHOLDER_REGEX = /\{\{pw1:\/\/([a-zA-Z0-9][a-zA-Z0-9._/-]{0,126}[a-zA-Z0-9])\}\}/g;
 const DIRECT_HANDLE_REGEX = /pw1:\/\/([a-zA-Z0-9][a-zA-Z0-9._/-]{0,126}[a-zA-Z0-9])/g;
+const PLACEHOLDER_DETECT = /\{\{pw1:\/\/([a-zA-Z0-9][a-zA-Z0-9._/-]{0,126}[a-zA-Z0-9])\}\}/;
+const DIRECT_HANDLE_DETECT = /pw1:\/\/([a-zA-Z0-9][a-zA-Z0-9._/-]{0,126}[a-zA-Z0-9])/;
 
 const FORBIDDEN_SNIFF_COMMANDS = new Set([
   'env',
@@ -60,6 +63,188 @@ const SAFE_OS_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ', 'TER
 export interface HostResolveOverride {
   address: string;
   port?: number;
+  /**
+   * Extra resolved records checked together with `address`.
+   * Any forbidden record denies the host (split-horizon / rebinding guard).
+   */
+  addresses?: string[];
+}
+
+export interface ResolvedAddressRecord {
+  address: string;
+}
+
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+const HANDLE_SCAN_MAX_DEPTH = 40;
+
+export function containsSecretHandle(value: unknown, seen?: WeakSet<object>, depth = 0): boolean {
+  if (depth > HANDLE_SCAN_MAX_DEPTH) return true;
+  if (typeof value === 'string') {
+    return PLACEHOLDER_DETECT.test(value) || DIRECT_HANDLE_DETECT.test(value);
+  }
+  if (typeof value !== 'object' || value === null) return false;
+  const visited = seen ?? new WeakSet<object>();
+  if (visited.has(value)) return false;
+  visited.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => containsSecretHandle(item, visited, depth + 1));
+  }
+  return Object.entries(value).some(
+    ([key, child]) => containsSecretHandle(key, visited, depth + 1) || containsSecretHandle(child, visited, depth + 1)
+  );
+}
+
+export function normalizeLookupHostname(hostname: string): string {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  const zone = host.indexOf('%');
+  if (zone !== -1) host = host.slice(0, zone);
+  return host;
+}
+
+function parseIPv4(address: string): number | null {
+  const parts = address.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    octets.push(octet);
+  }
+  return (((octets[0]! << 24) | (octets[1]! << 16) | (octets[2]! << 8) | octets[3]!) >>> 0);
+}
+
+function parseIPv6Hextets(address: string): number[] | null {
+  let text = normalizeLookupHostname(address);
+  if (!text.includes(':')) return null;
+  const zone = text.indexOf('%');
+  if (zone !== -1) text = text.slice(0, zone);
+
+  const dot = text.indexOf('.');
+  if (dot !== -1) {
+    const lastColon = text.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const v4 = parseIPv4(text.slice(lastColon + 1));
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    text = `${text.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  if (text.includes(':::')) return null;
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+  } else if (left.length + right.length > 7) {
+    return null;
+  }
+  const missing = halves.length === 1 ? 0 : 8 - (left.length + right.length);
+  const groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const hextets: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    hextets.push(Number.parseInt(group, 16));
+  }
+  return hextets;
+}
+
+type AddressClass = 'public' | 'private' | 'forbidden';
+
+function classifyIPv4(ip: number): AddressClass {
+  const o1 = (ip >>> 24) & 0xff;
+  const o2 = (ip >>> 16) & 0xff;
+  if (o1 === 0) return 'forbidden';
+  if (o1 === 169 && o2 === 254) return 'forbidden';
+  if (o1 >= 224 && o1 <= 239) return 'forbidden';
+  if (o1 === 127 || o1 === 10) return 'private';
+  if (o1 === 172 && o2 >= 16 && o2 <= 31) return 'private';
+  if (o1 === 192 && o2 === 168) return 'private';
+  if (o1 === 100 && o2 >= 64 && o2 <= 127) return 'private';
+  return 'public';
+}
+
+function isIpv4Mapped(hextets: readonly number[]): boolean {
+  return hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0xffff;
+}
+
+function classifyIPv6(hextets: readonly number[]): AddressClass {
+  if (isIpv4Mapped(hextets)) {
+    return classifyIPv4((((hextets[6]! << 16) | hextets[7]!) >>> 0));
+  }
+  const allZero = hextets.every((part) => part === 0);
+  if (allZero) return 'forbidden';
+  if (hextets.slice(0, 7).every((part) => part === 0) && hextets[7] === 1) return 'private';
+  if ((hextets[0]! & 0xff00) === 0xff00) return 'forbidden';
+  if ((hextets[0]! & 0xffc0) === 0xfe80) return 'forbidden';
+  if (
+    hextets[0] === 0xfd00 &&
+    hextets[1] === 0x0ec2 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0 &&
+    hextets[5] === 0 &&
+    hextets[6] === 0 &&
+    hextets[7] === 0x0254
+  ) {
+    return 'forbidden';
+  }
+  if ((hextets[0]! & 0xfe00) === 0xfc00) return 'private';
+  return 'public';
+}
+
+function classifyAddress(address: string): AddressClass | null {
+  const normalized = normalizeLookupHostname(address);
+  const v4 = parseIPv4(normalized);
+  if (v4 !== null) return classifyIPv4(v4);
+  const v6 = parseIPv6Hextets(normalized);
+  if (!v6) return null;
+  return classifyIPv6(v6);
+}
+
+function addressFamily(address: string): 4 | 6 | null {
+  const normalized = normalizeLookupHostname(address);
+  if (parseIPv4(normalized) !== null) return 4;
+  if (parseIPv6Hextets(normalized) !== null) return 6;
+  return null;
+}
+
+/**
+ * Reject link-local, cloud metadata, unspecified, and multicast addresses unconditionally.
+ * Reject private and loopback addresses unless `allowPrivateNetwork` is true.
+ * Any single bad record fails the whole answer set.
+ */
+export function assertResolvedAddress(
+  hostname: string,
+  records: readonly ResolvedAddressRecord[],
+  allowPrivateNetwork: boolean
+): PinnedAddress {
+  if (records.length === 0) {
+    throw new PolicyViolationError(`DNS resolution for host "${hostname}" returned no addresses`);
+  }
+  for (const record of records) {
+    const kind = classifyAddress(record.address);
+    const blocked = kind === null || kind === 'forbidden' || (kind === 'private' && allowPrivateNetwork !== true);
+    if (blocked) {
+      throw new PolicyViolationError(`Resolved address for host "${hostname}" is not permitted`);
+    }
+  }
+  const pinned = normalizeLookupHostname(records[0]!.address);
+  const family = addressFamily(pinned);
+  if (family === null) {
+    throw new PolicyViolationError(`Resolved address for host "${hostname}" is not permitted`);
+  }
+  return { address: pinned, family };
 }
 
 export interface BrokerOptions {
@@ -345,32 +530,10 @@ export class PasswordOneBroker {
       plaintextMap.set(alias, record.plaintext);
     }
 
-    // Phase 2: Atomically consume validated grants only after all secrets pass policy checks
-    if (req.grantId) {
-      for (const alias of referencedAliases) {
-        try {
-          this.#vault.consumeGrant({
-            grantId: req.grantId,
-            alias,
-            agentId: req.agentId,
-            tool: 'http',
-            targetHost: preCheckUrl.hostname,
-          });
-        } catch (err) {
-          this.#vault.appendAudit({
-            action: 'HTTP_DENY',
-            alias,
-            agentId: req.agentId ?? null,
-            grantId: req.grantId,
-            toolName: 'http',
-            target: preCheckUrl.href,
-            decision: 'DENY',
-            reason: err instanceof Error ? err.message : 'Grant consumption failed',
-          });
-          throw err;
-        }
-      }
-    }
+    const allowPrivateNetwork =
+      resolvedSecrets.size > 0 &&
+      Array.from(resolvedSecrets.values()).every((rec) => rec.metadata.policy.allowPrivateNetwork === true);
+    const primaryAliasEarly = Array.from(resolvedSecrets.keys())[0] ?? null;
 
     // Build initial request with JIT secret injection
     const targetUrl = new URL(replaceHandlesInText(req.url, plaintextMap));
@@ -428,6 +591,45 @@ export class PasswordOneBroker {
     const redirects: RedirectHopRecord[] = [];
 
     try {
+      if (normalizeLookupHostname(currentUrl.hostname) !== normalizeLookupHostname(preCheckUrl.hostname)) {
+        throw new PolicyViolationError('Secret substitution changed the authorized target hostname');
+      }
+
+      let activePin = await this.#resolvePinnedAddress(currentUrl.hostname, allowPrivateNetwork, {
+        action: 'HTTP_DENY',
+        alias: primaryAliasEarly,
+        agentId: req.agentId ?? null,
+        grantId: req.grantId ?? null,
+        target: `${currentUrl.origin}${currentUrl.pathname}`,
+      });
+
+      // Consume grants only after DNS resolution and address checks succeed.
+      if (req.grantId) {
+        for (const alias of referencedAliases) {
+          try {
+            this.#vault.consumeGrant({
+              grantId: req.grantId,
+              alias,
+              agentId: req.agentId,
+              tool: 'http',
+              targetHost: preCheckUrl.hostname,
+            });
+          } catch (err) {
+            this.#vault.appendAudit({
+              action: 'HTTP_DENY',
+              alias,
+              agentId: req.agentId ?? null,
+              grantId: req.grantId,
+              toolName: 'http',
+              target: preCheckUrl.href,
+              decision: 'DENY',
+              reason: err instanceof Error ? err.message : 'Grant consumption failed',
+            });
+            throw err;
+          }
+        }
+      }
+
       let hop = 0;
       let rawRes: RawHttpResult;
 
@@ -438,6 +640,8 @@ export class PasswordOneBroker {
           headers: currentHeaders,
           body: currentBody,
           timeoutMs,
+          pinnedAddress: activePin.address,
+          pinnedFamily: activePin.family,
         });
 
         const isRedirect =
@@ -588,6 +792,17 @@ export class PasswordOneBroker {
           strippedCredentials,
         });
 
+        if (extractSecretAliasesFromText(nextUrl.hostname).length > 0) {
+          throw new PolicyViolationError('Secret handles are forbidden inside redirect hostnames');
+        }
+        activePin = await this.#resolvePinnedAddress(nextUrl.hostname, allowPrivateNetwork, {
+          action: 'REDIRECT_BLOCK',
+          alias: primaryAliasEarly,
+          agentId: req.agentId ?? null,
+          grantId: req.grantId ?? null,
+          target: `${currentUrl.origin} -> ${nextUrl.origin}`,
+        });
+
         currentUrl = nextUrl;
         hop += 1;
       }
@@ -639,6 +854,8 @@ export class PasswordOneBroker {
           statusCode: rawRes.statusCode,
           redirectsCount: scrubbedRedirects.length,
           redactedAliases,
+          pinnedAddress: activePin.address,
+          resolvedAddresses: activePin.records,
         },
       });
 
@@ -680,12 +897,14 @@ export class PasswordOneBroker {
     headers: Record<string, string>;
     body?: string;
     timeoutMs: number;
+    pinnedAddress: string;
+    pinnedFamily: 4 | 6;
   }): Promise<RawHttpResult> {
     return new Promise((resolve, reject) => {
-      const logicalHostname = params.url.hostname.toLowerCase();
-      const override = this.#resolveOverrides[logicalHostname];
+      const logicalHostname = normalizeLookupHostname(params.url.hostname);
+      const rawHost = params.url.hostname.toLowerCase();
+      const override = this.#resolveOverrides[logicalHostname] ?? this.#resolveOverrides[rawHost];
 
-      const connectHostname = override ? override.address : params.url.hostname;
       const connectPort = override?.port
         ? override.port
         : params.url.port
@@ -693,6 +912,9 @@ export class PasswordOneBroker {
           : params.url.protocol === 'https:'
             ? 443
             : 80;
+      const pinnedAddress = params.pinnedAddress;
+      const pinnedFamily = params.pinnedFamily;
+      const servername = addressFamily(logicalHostname) === null ? logicalHostname : undefined;
 
       const outgoingHeaders: OutgoingHttpHeaders = { ...params.headers };
       const hasHost = Object.keys(outgoingHeaders).some((k) => k.toLowerCase() === 'host');
@@ -712,12 +934,23 @@ export class PasswordOneBroker {
         clientReq = reqFn(
           {
             protocol: params.url.protocol,
-            hostname: connectHostname,
+            hostname: logicalHostname,
             port: connectPort,
             method: params.method,
             path: `${params.url.pathname}${params.url.search}`,
             headers: outgoingHeaders,
             timeout: params.timeoutMs,
+            servername,
+            autoSelectFamily: false,
+            family: pinnedFamily,
+            lookup: (_hostname, options, callback) => {
+              const opts = typeof options === 'object' && options !== null ? options : {};
+              if (opts.all === true) {
+                callback(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+                return;
+              }
+              callback(null, pinnedAddress, pinnedFamily);
+            },
           },
           (res: IncomingMessage) => {
             const chunks: Buffer[] = [];
@@ -1077,5 +1310,101 @@ export class PasswordOneBroker {
         delete sterileEnv[k];
       }
     }
+  }
+
+  async #resolvePinnedAddress(
+    hostname: string,
+    allowPrivateNetwork: boolean,
+    audit: {
+      action: string;
+      alias: string | null;
+      agentId: string | null;
+      grantId: string | null;
+      target: string;
+    }
+  ): Promise<PinnedAddress & { records: string[] }> {
+    const normalized = normalizeLookupHostname(hostname);
+    let records: string[] = [];
+    try {
+      records = await this.#collectResolutionRecords(normalized, hostname);
+    } catch {
+      this.#auditAddressDenial(audit, normalized, records, `DNS resolution failed for host "${normalized}"`);
+      throw new PolicyViolationError(`DNS resolution failed for host "${normalized}"`);
+    }
+    if (records.length === 0) {
+      this.#auditAddressDenial(audit, normalized, records, `DNS resolution failed for host "${normalized}"`);
+      throw new PolicyViolationError(`DNS resolution failed for host "${normalized}"`);
+    }
+    try {
+      const pinned = assertResolvedAddress(
+        normalized,
+        records.map((address) => ({ address })),
+        allowPrivateNetwork
+      );
+      return { ...pinned, records };
+    } catch {
+      this.#auditAddressDenial(
+        audit,
+        normalized,
+        records,
+        `Resolved address for host "${normalized}" is not permitted`
+      );
+      throw new PolicyViolationError(`Resolved address for host "${normalized}" is not permitted`);
+    }
+  }
+
+  #auditAddressDenial(
+    audit: {
+      action: string;
+      alias: string | null;
+      agentId: string | null;
+      grantId: string | null;
+      target: string;
+    },
+    hostname: string,
+    records: readonly string[],
+    reason: string
+  ): void {
+    this.#vault.appendAudit({
+      action: audit.action,
+      alias: audit.alias,
+      agentId: audit.agentId,
+      grantId: audit.grantId,
+      toolName: 'http',
+      target: audit.target,
+      decision: 'DENY',
+      reason,
+      metadata: {
+        hostname,
+        resolvedAddresses: [...records],
+      },
+    });
+  }
+
+  async #collectResolutionRecords(normalizedHost: string, rawHostname: string): Promise<string[]> {
+    const override =
+      this.#resolveOverrides[normalizedHost] ?? this.#resolveOverrides[rawHostname.trim().toLowerCase()];
+    if (override) {
+      const extras = Array.isArray(override.addresses) ? override.addresses : [];
+      return [override.address, ...extras].map((item) => item.trim()).filter((item) => item.length > 0);
+    }
+
+    if (addressFamily(normalizedHost) !== null) {
+      let fromDns: string[] = [];
+      try {
+        const lookedUp = await dnsLookup(normalizedHost, { all: true, verbatim: true });
+        fromDns = lookedUp.map((item) => item.address);
+      } catch {
+        fromDns = [];
+      }
+      const records = [normalizedHost];
+      for (const address of fromDns) {
+        if (!records.includes(address)) records.push(address);
+      }
+      return records;
+    }
+
+    const lookedUp = await dnsLookup(normalizedHost, { all: true, verbatim: true });
+    return lookedUp.map((item) => item.address);
   }
 }

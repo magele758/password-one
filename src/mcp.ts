@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
-import { PasswordOneBroker, type BrokerOptions } from './broker.ts';
+import { containsSecretHandle, PasswordOneBroker, type BrokerOptions } from './broker.ts';
 import {
   DEFAULT_DEV_MASTER_KEY,
   PasswordOneError,
@@ -11,6 +11,8 @@ import {
   type ProxyHttpRequest,
 } from './types.ts';
 import { PasswordOneVault } from './vault.ts';
+
+const HANDLE_CAPABLE_TOOLS = new Set(['pw1_http_request', 'pw1_exec_command', 'pw1_scrub_output']);
 
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set([
   '2024-11-05',
@@ -208,6 +210,23 @@ export class PasswordOneMcpDispatcher {
         case 'tools/call': {
           const toolName = String(msg.params?.name ?? '');
           const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+          if (!HANDLE_CAPABLE_TOOLS.has(toolName) && containsSecretHandle(args)) {
+            this.#vault.appendAudit({
+              action: 'MCP_DENY',
+              toolName: toolName || null,
+              decision: 'DENY',
+              reason: 'Secret handles are only permitted in broker proxy or scrub tool arguments',
+              metadata: { toolName },
+            });
+            return {
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: {
+                code: -32602,
+                message: 'Secret handles are only permitted in broker proxy or scrub tool arguments',
+              },
+            };
+          }
           const toolResult = await this.#callTool(toolName, args);
           return {
             jsonrpc: '2.0',
